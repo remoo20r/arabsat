@@ -54,10 +54,12 @@ old=$(git rev-parse HEAD)
 sudo -u relay git pull -q --ff-only || exit 0
 new=$(git rev-parse HEAD)
 if [ "$old" != "$new" ] && ! git diff --quiet "$old" "$new" -- relay/relay.py; then systemctl restart arabesk-relay; fi
+[ -f relay/hook.sh ] && bash relay/hook.sh
 S
 chmod +x /usr/local/bin/relay-update
 echo "*/5 * * * * root /usr/local/bin/relay-update >/dev/null 2>&1" > /etc/cron.d/relay-update
 git config --system --add safe.directory /opt/relay/src
 systemctl daemon-reload
 systemctl enable --now arabesk-relay caddy
+bash /opt/relay/src/relay/hook.sh
 echo "RELAY READY https://${IP//./-}.sslip.io" > /var/lib/arabesk-relay/ready

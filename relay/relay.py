@@ -26,6 +26,71 @@ UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.1
 _lock = threading.Lock()
 _resolved = {}   # play path -> (time, real url)
 
+# Memory cache of movie pieces customers already watched (faster start/seek, fewer trips to the IPTV server).
+# Only on the big server: up to ~30% of its memory.
+BS = 1024 * 1024
+try:
+    _mem = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+except Exception:
+    _mem = 0
+CACHE_MAX = int(float(os.environ.get("CACHE_GB", "0")) * 1024 ** 3) or (int(_mem * 0.3) if _mem > 4 * 1024 ** 3 else 0)
+_cache = __import__("collections").OrderedDict()   # (path, block) -> bytes
+_sizes = {}                                        # path -> full file size
+_cache_bytes = 0
+_clock = threading.Lock()
+
+
+def cache_get(key):
+    with _clock:
+        b = _cache.get(key)
+        if b is not None:
+            _cache.move_to_end(key)
+        return b
+
+
+def cache_put(key, data):
+    global _cache_bytes
+    if not CACHE_MAX or len(data) != BS:
+        return
+    with _clock:
+        if key in _cache:
+            return
+        _cache[key] = data
+        _cache_bytes += len(data)
+        while _cache_bytes > CACHE_MAX and _cache:
+            _, old = _cache.popitem(last=False)
+            _cache_bytes -= len(old)
+
+
+# The small server hands videos to the big Arm server once it exists (watch.sh writes its address here)
+_peer = {"t": 0, "url": ""}
+
+
+def peer():
+    if time.time() - _peer["t"] < 30:
+        return _peer["url"]
+    _peer["t"] = time.time()
+    url = ""
+    try:
+        with open(os.path.join(STATE, "peer")) as f:
+            cand = f.read().strip()
+        if cand:
+            with urllib.request.urlopen(cand + "/health", timeout=4) as r:
+                if json.loads(r.read()).get("ok"):
+                    url = cand
+    except Exception:
+        url = ""
+    _peer["url"] = url
+    return url
+
+
+def parse_range(h):
+    try:
+        a, b = h.split("=", 1)[1].split(",")[0].split("-")
+        return int(a), (int(b) if b.strip() else None)
+    except Exception:
+        return None, None
+
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k):
@@ -114,13 +179,26 @@ class H(BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         if path == "/health":
             t = traffic()
-            return self.small(200, {"ok": True, "month": t["month"], "gb": round(t["bytes"] / 1024 ** 3, 2), "cap_gb": CAP_GB})
+            return self.small(200, {"ok": True, "month": t["month"], "gb": round(t["bytes"] / 1024 ** 3, 2), "cap_gb": CAP_GB,
+                                    "cache_mb": _cache_bytes // BS, "peer": _peer["url"]})
         parts = path.split("/")
         if len(parts) != 7 or parts[1] != "px" or parts[3] not in ("live", "movie", "series"):
             return self.small(404, {"error": "not found"})
         if traffic()["bytes"] >= CAP_GB * 1024 ** 3:
             return self.small(429, {"error": "cap"})
         rel = "/".join(parts[2:])
+        pu = peer()
+        if pu:
+            self.send_response(302)
+            self.send_header("Location", pu + path)
+            self.send_header("Content-Length", "0")
+            self.cors()
+            self.end_headers()
+            return
+        live = parts[3] == "live"
+        start, end = parse_range(self.headers.get("Range", "bytes=0-"))
+        if not live and CACHE_MAX and start is not None and rel in _sizes and cache_get((rel, start // BS)) is not None:
+            return self.from_cache(rel, start, end)
         try:
             target = resolve(rel)
         except Exception:
@@ -136,7 +214,12 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             _resolved.pop(rel, None)
             return self.small(504, {"error": "Server not reachable"})
-        live = parts[3] == "live"
+        total = None
+        cr = r.headers.get("Content-Range") or ""
+        if "/" in cr and cr.rsplit("/", 1)[1].isdigit():
+            total = int(cr.rsplit("/", 1)[1])
+            _sizes[rel] = total
+        off = start if (r.status == 206 and start is not None) else 0
         self.send_response(r.status)
         for h in ("Content-Type", "Content-Length", "Content-Range"):
             if r.headers.get(h):
@@ -153,6 +236,12 @@ class H(BaseHTTPRequestHandler):
             r.close()
             return
         sent = 0
+        pending = bytearray()
+        bstart = None if live or not CACHE_MAX else off
+        if bstart is not None and bstart % BS:
+            skip = BS - bstart % BS   # only whole, aligned pieces go to the cache
+        else:
+            skip = 0
         try:
             while True:
                 chunk = r.read(64 * 1024)
@@ -160,6 +249,18 @@ class H(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(chunk)
                 sent += len(chunk)
+                if bstart is not None:
+                    c = chunk
+                    if skip:
+                        cut = min(skip, len(c)); skip -= cut; c = c[cut:]
+                        if not skip:
+                            bstart = (off // BS + 1) * BS
+                    if c:
+                        pending += c
+                        while len(pending) >= BS:
+                            cache_put((rel, bstart // BS), bytes(pending[:BS]))
+                            del pending[:BS]
+                            bstart += BS
                 if sent >= 64 * 1024 * 1024:
                     add_traffic(sent)
                     sent = 0
@@ -167,6 +268,47 @@ class H(BaseHTTPRequestHandler):
             self.close_connection = True
         finally:
             r.close()
+            add_traffic(sent)
+
+
+    def from_cache(self, rel, start, end):
+        total = _sizes[rel]
+        end = total - 1 if end is None or end >= total else end
+        if start > end:
+            return self.small(416, {"error": "range"})
+        self.send_response(206)
+        self.send_header("Content-Type", "video/mp4" if rel.endswith(".mp4") else "application/octet-stream")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, total))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", "no-store")
+        self.cors()
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        pos, sent = start, 0
+        try:
+            while pos <= end:   # serve the cached pieces...
+                b = cache_get((rel, pos // BS))
+                if b is None:
+                    break
+                piece = b[pos % BS: min(BS, end - (pos // BS) * BS + 1)]
+                self.wfile.write(piece)
+                pos += len(piece)
+                sent += len(piece)
+            if pos <= end:      # ...then the rest from the IPTV server
+                target = resolve(rel)
+                hdr = {"User-Agent": self.headers.get("User-Agent") or UA, "Range": "bytes=%d-%d" % (pos, end)}
+                with urllib.request.urlopen(urllib.request.Request(target, headers=hdr), timeout=20) as r:
+                    while True:
+                        chunk = r.read(64 * 1024)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        sent += len(chunk)
+        except Exception:
+            self.close_connection = True
+        finally:
             add_traffic(sent)
 
 
