@@ -32,18 +32,31 @@ EXIST=$(q compute instance list -c "$C" --display-name arabesk-relay --lifecycle
 if [ -n "$EXIST" ] && [ "$EXIST" != "null" ]; then say "server already exists $EXIST"; ID=$EXIST; else
 ADS=$(q iam availability-domain list -c "$C" --query 'data[].name' --raw-output | tr -d '[]", ' | grep -v '^$')
 ID=""
-for SHAPE in VM.Standard.A1.Flex VM.Standard.E2.1.Micro; do
-  IMG=$(q compute image list -c "$C" --operating-system "Canonical Ubuntu" --operating-system-version "24.04" --shape "$SHAPE" --sort-by TIMECREATED --sort-order DESC --query 'data[0].id' --raw-output)
-  CFG=""; [ "$SHAPE" = "VM.Standard.A1.Flex" ] && CFG='--shape-config {"ocpus":2,"memoryInGBs":12}'
+IMG_A1=$(q compute image list -c "$C" --operating-system "Canonical Ubuntu" --operating-system-version "24.04" --shape VM.Standard.A1.Flex --sort-by TIMECREATED --sort-order DESC --query 'data[0].id' --raw-output)
+IMG_E2=$(q compute image list -c "$C" --operating-system "Canonical Ubuntu" --operating-system-version "24.04" --shape VM.Standard.E2.1.Micro --sort-by TIMECREATED --sort-order DESC --query 'data[0].id' --raw-output)
+launch() {  # $1 shape  $2 image  $3 AD  [$4 shape config]
+  timeout 90 oci compute instance launch --region "$R" --no-retry -c "$C" --availability-domain "$3" --shape "$1" ${4:+--shape-config "$4"} \
+    --image-id "$2" --subnet-id "$SUB" --assign-public-ip true --display-name arabesk-relay \
+    --boot-volume-size-in-gbs 50 --user-data-file /tmp/install.sh --query 'data.id' --raw-output 2>/tmp/oci.err
+}
+ROUNDS=${ROUNDS:-20}
+for round in $(seq 1 "$ROUNDS"); do
   for AD in $ADS; do
-    say "trying $SHAPE in $AD"
-    ID=$(q compute instance launch -c "$C" --availability-domain "$AD" --shape "$SHAPE" $CFG \
-      --image-id "$IMG" --subnet-id "$SUB" --assign-public-ip true --display-name arabesk-relay \
-      --boot-volume-size-in-gbs 50 --user-data-file /tmp/install.sh --query 'data.id' --raw-output)
+    say "round $round: Arm (2 CPU / 12 GB) in ${AD##*:}"
+    ID=$(launch VM.Standard.A1.Flex "$IMG_A1" "$AD" '{"ocpus":2,"memoryInGBs":12}')
     [ -n "$ID" ] && [ "$ID" != "null" ] && break 2
-    grep -o '"message": "[^"]*"' /tmp/oci.err | head -1
-    ID=""
+    grep -o '"message": "[^"]*"' /tmp/oci.err | head -1; ID=""
   done
+  # after a few rounds without Arm room, take the small free AMD server for now
+  if [ "$round" -ge 3 ]; then
+    for AD in $ADS; do
+      say "round $round: small AMD in ${AD##*:}"
+      ID=$(launch VM.Standard.E2.1.Micro "$IMG_E2" "$AD")
+      [ -n "$ID" ] && [ "$ID" != "null" ] && break 2
+      grep -o '"message": "[^"]*"' /tmp/oci.err | head -1; ID=""
+    done
+  fi
+  sleep 45
 done
 fi
 [ -z "$ID" ] && { say "NO FREE CAPACITY RIGHT NOW - run again later"; exit 1; }
