@@ -31,7 +31,21 @@ const store = {
   del(k) { try { localStorage.removeItem('as_' + k); } catch (e) {} },
 };
 
-const S = { servers: [], acc: store.get('acc', null), mem: {}, hls: null };
+const S = { servers: [], acc: store.get('acc', null), mem: {}, hls: null, relay: '' };
+// free Oracle video relay: iPhone movies/live go through it instead of the Google server (which has ~1 GB/month free)
+fetch('/api/config').then(r => r.json()).then(c => { S.relay = (c && c.relay) || ''; }).catch(() => {});
+// VLC (free app): plays any IPTV file straight from the IPTV server, nothing passes through our servers
+const VLC_STORE = 'https://apps.apple.com/app/vlc-media-player/id650377962';
+function openInVlc(path) {
+  const abs = path.startsWith('http') ? path : location.origin + path;
+  const t = Date.now();
+  location.href = 'vlc-x-callback://x-callback-url/stream?url=' + encodeURIComponent(abs);
+  // VLC not installed -> the page is still here after a moment: offer the free download
+  setTimeout(() => { if (Date.now() - t < 2600 && document.visibilityState === 'visible') {
+    if (confirm('VLC is not installed. Download the free VLC app from the App Store?')) location.href = VLC_STORE; } }, 1800);
+}
+const vlcBtn = (path) => `<button class="btn red vlcb" data-vlc="${esc(path)}">▶ Play in VLC (free app)</button>`;
+document.addEventListener('click', (e) => { const b = e.target.closest && e.target.closest('[data-vlc]'); if (b) { e.preventDefault(); openInVlc(b.dataset.vlc); } });
 const app = document.getElementById('app');
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const $ = (q, el) => (el || document).querySelector(q);
@@ -1051,6 +1065,7 @@ function stopVideo(v) {
 function tsOk() { return true; }
 function tsMark() {}
 async function playLive(v, c, msg) {
+  S.vlcLive = playUrl('live', c.stream_id, 'ts');
   const token = (S.playTok = (S.playTok || 0) + 1); S.lastTsErr = '';
   stopVideo(v);
   const show = (html) => { if (!msg) return; msg.innerHTML = html; msg.classList.toggle('hidden', !html); };
@@ -1062,7 +1077,8 @@ async function playLive(v, c, msg) {
   const viaUs = location.origin + playUrl('live', c.stream_id, 'ts').replace('/play/', '/px/');
   // 1) straight from the IPTV server (fastest)  2) through Arabesk TV's server (for phones that can't open it)  3) Safari HLS
   const tries = [];
-  if (mmsOk) { if (!S.needProxy) tries.push(['direct', direct]); tries.push(['proxy', viaUs]); }
+  const viaRelay = S.relay ? S.relay + playUrl('live', c.stream_id, 'ts').replace('/play/', '/px/') : '';
+  if (mmsOk) { if (!S.needProxy) tries.push(['direct', direct]); if (viaRelay) tries.push(['relay', viaRelay]); tries.push(['proxy', viaUs]); }
   const errs = [];
   const next = async () => {
     if (token !== S.playTok) return;
@@ -1079,7 +1095,7 @@ async function playLive(v, c, msg) {
         autoCleanupSourceBuffer: true, autoCleanupMaxBackwardDuration: 60, autoCleanupMinBackwardDuration: 30 });
       S.ts = p; let started = false, failed = false;
       p.attachMediaElement(v); p.load();
-      v.onplaying = () => { started = true; show(''); if (t[0] === 'proxy' && errs.length) S.needProxy = true; };
+      v.onplaying = () => { started = true; show(''); if (t[0] !== 'direct' && errs.length) S.needProxy = true; };
       v.onwaiting = () => show('<div class="spin"></div>');
       const fail = (why) => { if (failed || token !== S.playTok) return; failed = true; errs.push(t[0] + ':' + why); next(); };
       p.on(mpegts.Events.ERROR, (type, detail, info) => { if (started && type === mpegts.ErrorTypes.MEDIA_ERROR) return; fail(detail + (info && info.code ? ':' + info.code : '')); });
@@ -1097,7 +1113,7 @@ function diagLine(code) {
 }
 async function explainFail(show, code) {
   try { fetch('/api/clientlog', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ msg: diagLine(code) + ' · s' + (S.acc && S.acc.s) }) }); } catch (e) {}
-  show('This channel is not available right now.<br>Try another channel.' + `<small class="ecode">${esc(diagLine(code))}</small>`);
+  show('This channel is not available right now.<br>Try another channel.' + (isIOS && S.vlcLive ? '<br>' + vlcBtn(S.vlcLive) : '') + `<small class="ecode">${esc(diagLine(code))}</small>`);
   try {
     const j = await api({}); const u = (j && j.user_info) || {};
     if (+u.max_connections && +u.active_cons >= +u.max_connections)
@@ -1139,18 +1155,20 @@ async function loadVideo(v, url, o) {
   // so movies/episodes go through our server (which fixes it). Other browsers go direct and
   // only fall back to our server if the direct link fails.
   const viaProxy = (u) => u.startsWith('/play/') ? '/px/' + u.slice(6) : u;
-  let cur = isIOS ? viaProxy(url) : url, startAt = o.start || 0;
+  const viaRelay = (u) => (S.relay && u.startsWith('/play/')) ? S.relay + '/px/' + u.slice(6) : null;
+  // order: iPhone -> free relay, then our server; others -> direct, then our server
+  const order = isIOS ? [viaRelay(url), viaProxy(url)].filter(Boolean) : [url, viaProxy(url)];
+  let cur = order.shift(), startAt = o.start || 0;
   const go = () => {
     v.src = cur;
     if (startAt) v.addEventListener('loadedmetadata', () => { try { v.currentTime = startAt; } catch (e) {} }, { once: true });
     v.play().catch(() => {});
   };
   v.onerror = () => {
-    const alt = viaProxy(cur);
-    if (alt !== cur) { startAt = v.currentTime || startAt; cur = alt; go(); return; }
+    if (order.length) { startAt = v.currentTime || startAt; cur = order.shift(); go(); return; }
     const err = v.error ? v.error.code : '?';
     try { fetch('/api/clientlog', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ msg: 'vod fail ' + err + ' · ' + url.split('/').pop() + ' · ' + (isIOS ? 'ios' : 'other') }) }); } catch (e) {}
-    show('This video can\'t play here.<br>The format may not be supported on this device.');
+    show(isIOS ? 'This video can\'t play inside the app right now.<br>' + vlcBtn(url) : 'This video can\'t play here.<br>The format may not be supported on this device.');
   };
   go();
 }
@@ -1204,7 +1222,7 @@ function openPlayer(o) {
   fpEl = document.createElement('div'); fpEl.className = 'fp' + (o.live ? ' islive' : '');
   fpEl.innerHTML = `<div class="vw"><video playsinline webkit-playsinline autoplay ${o.live ? 'controls' : ''}></video><div class="vmsg hidden"></div>
     <div class="pctl">
-      <div class="ptop"><button class="ibtn" id="fpx">${I.back}</button><h3 dir="auto">${esc(o.title)}</h3><button class="ibtn" id="fpf">${I.full}</button></div>
+      <div class="ptop"><button class="ibtn" id="fpx">${I.back}</button><h3 dir="auto">${esc(o.title)}</h3>${isIOS ? `<button class="ibtn vlct" data-vlc="${esc(o.live ? playUrl('live', o.live.stream_id, 'ts') : o.url)}" aria-label="Play in VLC">VLC</button>` : ''}<button class="ibtn" id="fpf">${I.full}</button></div>
       ${o.live ? '' : `<div class="pmid"><button class="pbig sm" id="pb10" aria-label="Back 10 seconds">${I2.back10}</button>
         <button class="pbig" id="ppl" aria-label="Play or pause">${I2.pause}</button>
         <button class="pbig sm" id="pf10" aria-label="Forward 10 seconds">${I2.fwd10}</button></div>

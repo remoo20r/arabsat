@@ -10,3 +10,6 @@ android/.gradle/
 *.keystore
 *.jks
 codes_used.json
+traffic.json
+traffic.json.tmp
+px_cap_gb

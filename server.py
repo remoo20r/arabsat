@@ -228,6 +228,58 @@ CACHEABLE = {
 }
 
 
+# ---- video passing through this server (iPhone fallback): counted per month, with a cap so the free plan is never passed
+_TRAFFIC_LOCK = threading.Lock()
+
+
+def _traffic_file():
+    return os.path.join(ROOT, "traffic.json")
+
+
+def traffic_get():
+    try:
+        with open(_traffic_file(), encoding="utf-8") as f:
+            t = json.load(f)
+    except Exception:
+        t = {}
+    m = time.strftime("%Y-%m")
+    if t.get("month") != m:
+        t = {"month": m, "bytes": 0, "apk": 0}
+    return t
+
+
+def traffic_add(n, key="bytes"):
+    if n <= 0:
+        return
+    with _TRAFFIC_LOCK:
+        t = traffic_get()
+        t[key] = int(t.get(key, 0)) + int(n)
+        tmp = _traffic_file() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(t, f)
+        os.replace(tmp, _traffic_file())
+
+
+def relay_url():
+    """Free Oracle video relay (https://<ip>.sslip.io) the iPhone app streams movies through; '' = none."""
+    try:
+        with open(os.path.join(ROOT, "relay_url"), encoding="utf-8") as f:
+            return f.read().strip().rstrip("/")
+    except Exception:
+        return os.environ.get("RELAY", "").rstrip("/")
+
+
+def traffic_cap_bytes():
+    """Monthly cap for video through this server. A file px_cap_gb overrides; otherwise 150 GB while the
+    Google trial credit pays for it, and 0.5 GB after Feb 5 2027 (free plan = 1 GB/month for everything)."""
+    try:
+        with open(os.path.join(ROOT, "px_cap_gb"), encoding="utf-8") as f:
+            return float(f.read().strip()) * 1024 ** 3
+    except Exception:
+        pass
+    return (150 if time.time() < 1801872000 else 0.5) * 1024 ** 3
+
+
 class Handler(SimpleHTTPRequestHandler):
     server_version = "ArabeskTV/1.0"
 
@@ -294,7 +346,7 @@ class Handler(SimpleHTTPRequestHandler):
             if url.path == "/api/geo":
                 return self.geo()
             if url.path == "/api/config":
-                return self.send_json({"rp": RP_ID})
+                return self.send_json({"rp": RP_ID, "relay": relay_url()})
             if url.path == "/api/sess/new":
                 sid = secrets.token_urlsafe(16)
                 SESS[sid] = {"ts": time.time()}
@@ -606,7 +658,11 @@ class Handler(SimpleHTTPRequestHandler):
                                 "server": name, "custom": custom, "host": rec.get("host", "") if custom else "",
                                 "device": "Android app" if rec.get("aid") else ("iPhone / web (Face ID)" if rec.get("pk") else "web"),
                                 "created": rec.get("ts", 0), "activated_at": rec.get("at", 0)})
-                return self.send_json({"codes": out, "servers": [x["name"] for x in sv]})
+                t = traffic_get()
+                return self.send_json({"codes": out, "servers": [x["name"] for x in sv],
+                                       "traffic": {"month": t["month"], "video_gb": round(t.get("bytes", 0) / 1024 ** 3, 2),
+                                                   "apk_gb": round(t.get("apk", 0) / 1024 ** 3, 2),
+                                                   "cap_gb": round(traffic_cap_bytes() / 1024 ** 3, 2)}})
             name = str(body.get("name") or "").strip()[:40]
             host = str(body.get("host") or "").strip()
             if host and not host.lower().startswith(("http://", "https://")):
@@ -811,6 +867,9 @@ class Handler(SimpleHTTPRequestHandler):
         if len(parts) != 7 or parts[3] not in ("live", "movie", "series"):
             raise ValueError("bad path")
         _, _, s, kind, u, p, fname = parts
+        if traffic_get().get("bytes", 0) >= traffic_cap_bytes():
+            # monthly free allowance used up: the app shows "play in VLC" instead (costs us nothing)
+            return self.send_json({"error": "cap"}, 429)
         host = self.server_host(s)
         target = "%s/%s/%s/%s/%s" % (host, kind, u, p, fname)
         ua = self.headers.get("User-Agent") or UA
@@ -837,16 +896,22 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_header("Accept-Ranges", "bytes")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
+        sent = 0
         try:
             while True:
                 chunk = r.read(64 * 1024)
                 if not chunk:
                     break
                 self.wfile.write(chunk)
+                sent += len(chunk)
+                if sent >= 32 * 1024 * 1024:   # write the counter every 32 MB so long streams count too
+                    traffic_add(sent)
+                    sent = 0
         except Exception:
             pass
         finally:
             r.close()
+            traffic_add(sent)
 
     def play(self, path):
         # /play/<s>/<type>/<u>/<p>/<file>
