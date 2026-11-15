@@ -62,6 +62,18 @@ def cache_put(key, data):
             _cache_bytes -= len(old)
 
 
+# How many viewers at once before new ones are told "full" (the iPhone app then uses VLC, which costs nothing).
+# Small AMD server ~50 Mbit/s -> 12 viewers; the big Arm server ~2 Gbit/s -> 300.
+MAX_VIEWERS = int(os.environ.get("MAX_VIEWERS", "0")) or (300 if _mem > 4 * 1024 ** 3 else 12)
+_active = {}   # (client ip, file) -> open requests
+_alock = threading.Lock()
+
+
+def viewers():
+    with _alock:
+        return len({k[0] + "|" + k[1].split("/", 3)[-1] for k in _active})
+
+
 # The small server hands videos to the big Arm server once it exists (watch.sh writes its address here)
 _peer = {"t": 0, "url": ""}
 
@@ -191,7 +203,8 @@ class H(BaseHTTPRequestHandler):
         if path == "/health":
             t = traffic()
             return self.small(200, {"ok": True, "month": t["month"], "gb": round(t["bytes"] / 1024 ** 3, 2), "cap_gb": CAP_GB,
-                                    "cache_mb": _cache_bytes // BS, "peer": _peer["url"], "watch": watch_status()})
+                                    "cache_mb": _cache_bytes // BS, "peer": _peer["url"], "watch": watch_status(),
+                                    "viewers": viewers(), "max_viewers": MAX_VIEWERS})
         parts = path.split("/")
         if len(parts) != 7 or parts[1] != "px" or parts[3] not in ("live", "movie", "series"):
             return self.small(404, {"error": "not found"})
@@ -207,6 +220,26 @@ class H(BaseHTTPRequestHandler):
             self.end_headers()
             return
         live = parts[3] == "live"
+        ip = (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[0].strip()
+        key = (ip, rel)
+        with _alock:
+            known = key in _active
+            busy = not known and len({k[0] + "|" + k[1].split("/", 3)[-1] for k in _active}) >= MAX_VIEWERS
+            if not busy:
+                _active[key] = _active.get(key, 0) + 1
+        if busy:
+            return self.small(503, {"error": "full"})
+        try:
+            return self.stream(parts, rel, live)
+        finally:
+            with _alock:
+                n = _active.get(key, 1) - 1
+                if n > 0:
+                    _active[key] = n
+                else:
+                    _active.pop(key, None)
+
+    def stream(self, parts, rel, live):
         start, end = parse_range(self.headers.get("Range", "bytes=0-"))
         if not live and CACHE_MAX and start is not None and rel in _sizes and cache_get((rel, start // BS)) is not None:
             return self.from_cache(rel, start, end)

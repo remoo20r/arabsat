@@ -260,6 +260,34 @@ def traffic_add(n, key="bytes"):
         os.replace(tmp, _traffic_file())
 
 
+# who is using the app right now (in memory only): account -> last time seen / last video started
+SEEN = {}
+
+
+def seen(user, kind, watch=False):
+    u = str(user or "").strip().lower()
+    if not u:
+        return
+    now = time.time()
+    rec = SEEN.get(u) or {"t": 0, "w": 0, "k": kind}
+    rec["t"], rec["k"] = now, kind
+    if watch:
+        rec["w"] = now
+    SEEN[u] = rec
+    if len(SEEN) > 5000:
+        for k in [k for k, v in SEEN.items() if now - v["t"] > 86400]:
+            SEEN.pop(k, None)
+
+
+def online_summary():
+    now = time.time()
+    act = {u: v for u, v in SEEN.items() if now - v["t"] < 900}
+    return {"active_15min": len(act),
+            "watching_15min": sum(1 for v in act.values() if now - v["w"] < 900),
+            "by_app": {k: sum(1 for v in act.values() if v["k"] == k) for k in ("android", "web", "iphone")},
+            "accounts": sorted(act)[:200]}
+
+
 def relay_url():
     """Free Oracle video relay (https://<ip>.sslip.io) the iPhone app streams movies through; '' = none."""
     try:
@@ -659,7 +687,7 @@ class Handler(SimpleHTTPRequestHandler):
                                 "device": "Android app" if rec.get("aid") else ("iPhone / web (Face ID)" if rec.get("pk") else "web"),
                                 "created": rec.get("ts", 0), "activated_at": rec.get("at", 0)})
                 t = traffic_get()
-                return self.send_json({"codes": out, "servers": [x["name"] for x in sv],
+                return self.send_json({"online": online_summary(), "codes": out, "servers": [x["name"] for x in sv],
                                        "traffic": {"month": t["month"], "video_gb": round(t.get("bytes", 0) / 1024 ** 3, 2),
                                                    "apk_gb": round(t.get("apk", 0) / 1024 ** 3, 2),
                                                    "cap_gb": round(traffic_cap_bytes() / 1024 ** 3, 2)}})
@@ -771,6 +799,8 @@ class Handler(SimpleHTTPRequestHandler):
         user, pw = q.pop("u", ""), q.pop("p", "")
         if not user or not pw:
             raise ValueError("missing login")
+        ua = self.headers.get("User-Agent") or ""
+        seen(user, "iphone" if ("iPhone" in ua or "iPad" in ua) else "web")
         action = q.get("action", "")
         params = {"username": user, "password": pw}
         params.update(q)
@@ -811,6 +841,12 @@ class Handler(SimpleHTTPRequestHandler):
         s, rest = parts[2], parts[3]
         host = self.server_host(s)
         target = host + "/" + rest + ("?" + url.query if url.query else "")
+        _q = dict(urllib.parse.parse_qsl(url.query or ""))
+        _seg = rest.split("/")
+        if _q.get("username"):
+            seen(_q["username"], "android")
+        elif len(_seg) >= 3 and _seg[0] in ("live", "movie", "series", "timeshift"):
+            seen(_seg[1], "android", watch=True)
         if rest not in ("player_api.php", "xmltv.php", "get.php", "panel_api.php"):
             self.send_response(302)
             self.send_header("Location", target)
@@ -867,6 +903,7 @@ class Handler(SimpleHTTPRequestHandler):
         if len(parts) != 7 or parts[3] not in ("live", "movie", "series"):
             raise ValueError("bad path")
         _, _, s, kind, u, p, fname = parts
+        seen(urllib.parse.unquote(u), "iphone", watch=True)
         if traffic_get().get("bytes", 0) >= traffic_cap_bytes():
             # monthly free allowance used up: the app shows "play in VLC" instead (costs us nothing)
             return self.send_json({"error": "cap"}, 429)
@@ -921,6 +958,8 @@ class Handler(SimpleHTTPRequestHandler):
         _, _, s, kind, u, p, fname = parts
         if kind not in ("live", "movie", "series"):
             raise ValueError("bad type")
+        ua = self.headers.get("User-Agent") or ""
+        seen(urllib.parse.unquote(u), "iphone" if ("iPhone" in ua or "iPad" in ua) else "web", watch=True)
         host = self.server_host(s)
         target = "%s/%s/%s/%s/%s" % (host, kind, u, p, fname)
         self.send_response(302)

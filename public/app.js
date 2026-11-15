@@ -1159,6 +1159,14 @@ async function loadVideo(v, url, o) {
   // order: iPhone -> free relay, then our server; others -> direct, then our server
   const order = isIOS ? [viaRelay(url), viaProxy(url)].filter(Boolean) : [url, viaProxy(url)];
   let cur = order.shift(), startAt = o.start || 0;
+  // free relay full right now -> offer VLC (free, straight from the IPTV server) instead of making everyone slow
+  if (isIOS && S.relay && cur && cur.startsWith(S.relay)) {
+    try {
+      const ctl = new AbortController(); const tm = setTimeout(() => ctl.abort(), 4000);
+      const r = await fetch(cur, { method: 'HEAD', signal: ctl.signal }); clearTimeout(tm);
+      if (r.status === 503) { show('Lots of viewers right now.<br>Watch it in VLC (free app) with no waiting:<br>' + vlcBtn(url)); return; }
+    } catch (e) {}
+  }
   const go = () => {
     v.src = cur;
     if (startAt) v.addEventListener('loadedmetadata', () => { try { v.currentTime = startAt; } catch (e) {} }, { once: true });
