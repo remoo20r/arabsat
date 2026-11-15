@@ -84,6 +84,17 @@ def peer():
     return url
 
 
+def watch_status():
+    def tail(name, n):
+        try:
+            with open(os.path.join(STATE, name), errors="replace") as f:
+                return f.read()[-n:].strip()
+        except Exception:
+            return ""
+    return {"cli": os.path.exists("/opt/oci/bin/oci"), "log": tail("watch.log", 300), "err": tail("watch.err", 300),
+            "ran": int(os.path.getmtime(os.path.join(STATE, "watch.err"))) if os.path.exists(os.path.join(STATE, "watch.err")) else 0}
+
+
 def parse_range(h):
     try:
         a, b = h.split("=", 1)[1].split(",")[0].split("-")
@@ -180,7 +191,7 @@ class H(BaseHTTPRequestHandler):
         if path == "/health":
             t = traffic()
             return self.small(200, {"ok": True, "month": t["month"], "gb": round(t["bytes"] / 1024 ** 3, 2), "cap_gb": CAP_GB,
-                                    "cache_mb": _cache_bytes // BS, "peer": _peer["url"]})
+                                    "cache_mb": _cache_bytes // BS, "peer": _peer["url"], "watch": watch_status()})
         parts = path.split("/")
         if len(parts) != 7 or parts[1] != "px" or parts[3] not in ("live", "movie", "series"):
             return self.small(404, {"error": "not found"})
