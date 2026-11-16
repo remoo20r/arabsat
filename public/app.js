@@ -32,10 +32,10 @@ const store = {
 };
 
 const S = { servers: [], acc: store.get('acc', null), mem: {}, hls: null, relay: '' };
-// Test switch for "play straight from the IPTV server first" on iPhone (saves relay / cloud traffic).
-// Open the app once with ?direct=1 to turn it on for this phone, ?direct=0 to turn it off.
+// iPhone plays straight from the IPTV server first (saves relay / cloud traffic), then falls back to the relay.
+// On by default since v42 (tested on iPhone 2026-11-16). Open the app once with ?direct=0 to turn it off for a phone, ?direct=1 to turn it back on.
 (() => { const d = new URLSearchParams(location.search).get('direct'); if (d === '1') store.set('directFirst', true); else if (d === '0') store.set('directFirst', false); })();
-const directFirst = () => isIOS && !!store.get('directFirst', false);
+const directFirst = () => isIOS && store.get('directFirst', true) !== false;
 // free Oracle video relay: iPhone movies/live go through it instead of the Google server (which has ~1 GB/month free)
 fetch('/api/config').then(r => r.json()).then(c => { S.relay = (c && c.relay) || ''; }).catch(() => {});
 // VLC (free app): plays any IPTV file straight from the IPTV server, nothing passes through our servers
