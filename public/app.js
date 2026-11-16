@@ -32,6 +32,10 @@ const store = {
 };
 
 const S = { servers: [], acc: store.get('acc', null), mem: {}, hls: null, relay: '' };
+// Test switch for "play straight from the IPTV server first" on iPhone (saves relay / cloud traffic).
+// Open the app once with ?direct=1 to turn it on for this phone, ?direct=0 to turn it off.
+(() => { const d = new URLSearchParams(location.search).get('direct'); if (d === '1') store.set('directFirst', true); else if (d === '0') store.set('directFirst', false); })();
+const directFirst = () => isIOS && !!store.get('directFirst', false);
 // free Oracle video relay: iPhone movies/live go through it instead of the Google server (which has ~1 GB/month free)
 fetch('/api/config').then(r => r.json()).then(c => { S.relay = (c && c.relay) || ''; }).catch(() => {});
 // VLC (free app): plays any IPTV file straight from the IPTV server, nothing passes through our servers
@@ -1078,12 +1082,28 @@ async function playLive(v, c, msg) {
   // 1) straight from the IPTV server (fastest)  2) through Arabesk TV's server (for phones that can't open it)  3) Safari HLS
   const tries = [];
   const viaRelay = S.relay ? S.relay + playUrl('live', c.stream_id, 'ts').replace('/play/', '/px/') : '';
-  if (mmsOk) { if (!S.needProxy) tries.push(['direct', direct]); if (viaRelay) tries.push(['relay', viaRelay]); tries.push(['proxy', viaUs]); }
+  const hlsFirst = directFirst() && canNativeHls();
+  if (mmsOk && !S.needProxy) tries.push(['direct', direct]);
+  if (hlsFirst) tries.push(['hls', location.origin + playUrl('live', c.stream_id, 'm3u8')]);
+  if (mmsOk) { if (viaRelay) tries.push(['relay', viaRelay]); tries.push(['proxy', viaUs]); }
   const errs = [];
+  let hlsTried = false;
+  const tryHls = (t) => {
+    hlsTried = true; stopVideo(v);
+    let started = false, failed = false, blocked = false;
+    const fail = (why) => { if (failed || started || token !== S.playTok) return; failed = true; errs.push('hls:' + why); next(); };
+    v.onplaying = () => { started = true; show(''); if (errs.length) S.needProxy = true; };
+    v.onwaiting = () => show('<div class="spin"></div>');
+    v.onerror = () => fail((v.error && v.error.code) || '?');
+    v.src = t[1];
+    const pr = v.play(); if (pr && pr.catch) pr.catch((err) => { if (err && err.name === 'NotAllowedError') { blocked = true; tapToPlay(v, msg); } });
+    setTimeout(() => { if (token === S.playTok && !started && !blocked) fail('timeout'); }, 9000);
+  };
   const next = async () => {
     if (token !== S.playTok) return;
     const t = tries.shift();
-    if (!t) { S.lastTsErr = errs.join(' / '); playHls(v, c, msg, token, failMsg); return; }
+    if (!t) { S.lastTsErr = errs.join(' / '); if (hlsTried) failMsg(S.lastTsErr); else playHls(v, c, msg, token, failMsg); return; }
+    if (t[0] === 'hls') return tryHls(t);
     try {
       await loadMpegts();
       if (token !== S.playTok) return;
@@ -1157,23 +1177,41 @@ async function loadVideo(v, url, o) {
   const viaProxy = (u) => u.startsWith('/play/') ? '/px/' + u.slice(6) : u;
   const viaRelay = (u) => (S.relay && u.startsWith('/play/')) ? S.relay + '/px/' + u.slice(6) : null;
   // order: iPhone -> free relay, then our server; others -> direct, then our server
-  const order = isIOS ? [viaRelay(url), viaProxy(url)].filter(Boolean) : [url, viaProxy(url)];
+  const tryDirect = directFirst();
+  const order = isIOS ? [tryDirect ? url : null, viaRelay(url), viaProxy(url)].filter(Boolean) : [url, viaProxy(url)];
   let cur = order.shift(), startAt = o.start || 0;
+  const tok = (S.vodTok = (S.vodTok || 0) + 1);
   // free relay full right now -> offer VLC (free, straight from the IPTV server) instead of making everyone slow
-  if (isIOS && S.relay && cur && cur.startsWith(S.relay)) {
+  const relayFull = async (u) => {
+    if (!(isIOS && S.relay && u && u.startsWith(S.relay))) return false;
     try {
       const ctl = new AbortController(); const tm = setTimeout(() => ctl.abort(), 4000);
-      const r = await fetch(cur, { method: 'HEAD', signal: ctl.signal }); clearTimeout(tm);
-      if (r.status === 503) { show('Lots of viewers right now.<br>Watch it in VLC (free app) with no waiting:<br>' + vlcBtn(url)); return; }
-    } catch (e) {}
-  }
+      const r = await fetch(u, { method: 'HEAD', signal: ctl.signal }); clearTimeout(tm);
+      return r.status === 503;
+    } catch (e) { return false; }
+  };
+  const fullMsg = () => show('Lots of viewers right now.<br>Watch it in VLC (free app) with no waiting:<br>' + vlcBtn(url));
+  if (await relayFull(cur)) { fullMsg(); return; }
+  let timer = null;
   const go = () => {
+    clearTimeout(timer);
     v.src = cur;
     if (startAt) v.addEventListener('loadedmetadata', () => { try { v.currentTime = startAt; } catch (e) {} }, { once: true });
+    // a direct link that never starts (no error, no picture) moves on after 8 seconds
+    if (tryDirect && cur === url) {
+      v.addEventListener('loadedmetadata', () => clearTimeout(timer), { once: true });
+      timer = setTimeout(() => { if (tok === S.vodTok && cur === url && v.readyState < 1 && v.onerror) v.onerror(); }, 8000);
+    }
     v.play().catch(() => {});
   };
-  v.onerror = () => {
-    if (order.length) { startAt = v.currentTime || startAt; cur = order.shift(); go(); return; }
+  v.onerror = async () => {
+    clearTimeout(timer);
+    if (tok !== S.vodTok) return;
+    if (order.length) {
+      startAt = v.currentTime || startAt; cur = order.shift();
+      if (await relayFull(cur)) { if (tok === S.vodTok) fullMsg(); return; }
+      if (tok === S.vodTok) go(); return;
+    }
     const err = v.error ? v.error.code : '?';
     try { fetch('/api/clientlog', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ msg: 'vod fail ' + err + ' · ' + url.split('/').pop() + ' · ' + (isIOS ? 'ios' : 'other') }) }); } catch (e) {}
     show(isIOS ? 'This video can\'t play inside the app right now.<br>' + vlcBtn(url) : 'This video can\'t play here.<br>The format may not be supported on this device.');
