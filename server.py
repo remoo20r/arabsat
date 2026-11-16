@@ -13,14 +13,18 @@ import re
 import mimetypes
 mimetypes.add_type("application/vnd.android.package-archive", ".apk")
 
-# Windows and Mac apps are too big for this server's free 1 GB/month, so the
-# short links send the browser to the files attached to the latest GitHub
-# release "desktop-latest" of this repo (GitHub serves the download, not this
-# server). A fixed tag, so the LG release ("lg-latest") can't take its place.
-_REL = "https://github.com/remoo20r/arabsat/releases/download/desktop-latest/"
+# Every app download is served by GitHub (free), not by this server (only
+# 1 GB/month outgoing is free). Each app has a FIXED release tag in this repo,
+# so these links never change: a new version replaces the file on the same tag.
+_GH = "https://github.com/remoo20r/arabsat/releases/download/"
+APK_URL = _GH + "android-latest/ArabeskTV.apk"
 DESKTOP_LINKS = {
-    "/windows": _REL + "ArabeskTV-Windows.exe", "/pc": _REL + "ArabeskTV-Windows.exe",
-    "/mac": _REL + "ArabeskTV-Mac.dmg", "/macbook": _REL + "ArabeskTV-Mac.dmg",
+    "/windows": _GH + "desktop-latest/ArabeskTV-Windows.exe",
+    "/pc": _GH + "desktop-latest/ArabeskTV-Windows.exe",
+    "/mac": _GH + "desktop-latest/ArabeskTV-Mac.dmg",
+    "/macbook": _GH + "desktop-latest/ArabeskTV-Mac.dmg",
+    # Android: the old short links and the old direct file link all go to GitHub.
+    "/apk": APK_URL, "/android": APK_URL, "/app": APK_URL, "/ArabeskTV.apk": APK_URL,
 }
 import base64
 import gzip
@@ -435,7 +439,7 @@ class Handler(SimpleHTTPRequestHandler):
         except Exception as e:  # noqa
             sys.stderr.write("error: %r\n" % e)
             return self.send_json({"error": "server error"}, 502)
-        if url.path in DESKTOP_LINKS:   # Windows / Mac app downloads, served by GitHub
+        if url.path in DESKTOP_LINKS:   # every app download is served by GitHub
             return self.desktop_redirect(url.path)
         if url.path in ("/apk", "/android", "/app"):   # short link for the Android app download
             self.send_response(302)
