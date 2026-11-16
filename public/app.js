@@ -255,6 +255,10 @@ function applyActivation(j) {
   store.set('acc', S.acc);
   return changed;
 }
+// Windows / Mac browser: offer the desktop app, which plays everything straight from the server (no Safari limits, no relay)
+const desktopOS = isIOS ? '' : /Windows/.test(navigator.userAgent) ? 'windows' : /Macintosh/.test(navigator.userAgent) ? 'mac' : '';
+const desktopAppHTML = () => !desktopOS ? '' : `<div class="hint" style="margin-top:12px"><a class="chip-a" href="/${desktopOS}">⬇︎ Download Arabesk TV for ${desktopOS === 'mac' ? 'Mac' : 'Windows'}</a></div>
+  <div class="hint" dir="rtl">نزّل تطبيق Arabesk TV ${desktopOS === 'mac' ? 'للماك' : 'للويندوز'}: بيشغّل كل القنوات والأفلام أحسن من المتصفح.</div>`;
 const fmtCode = (c) => String(c).replace(/^(\d{3})(\d{3})$/, '$1 $2');
 let pollT = null;
 async function renderLogin(err) {
@@ -279,7 +283,7 @@ async function renderLogin(err) {
       <div class="hint">Send this code to Arabesk customer service to activate your app.</div>
       <div class="hint" dir="rtl">ابعت الكود ده لخدمة عملاء Arabesk علشان يتفعّل التطبيق.</div>
       <div class="wait"><div class="spin" style="width:20px;height:20px;border-width:2px"></div><span id="ws">Waiting for activation...</span></div></div>
-    <div class="err" id="le">${esc(err || '')}</div>
+    <div class="err" id="le">${esc(err || '')}</div>${desktopAppHTML()}
   </div>${supportHTML()}</div>`;
   const d = device();
   $('#dc').textContent = fmtCode(d.code);

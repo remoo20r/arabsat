@@ -12,6 +12,16 @@ Server hosts live in servers.json next to this file (not in git):
 import re
 import mimetypes
 mimetypes.add_type("application/vnd.android.package-archive", ".apk")
+
+# Windows and Mac apps are too big for this server's free 1 GB/month, so the
+# short links send the browser to the files attached to the latest GitHub
+# release "desktop-latest" of this repo (GitHub serves the download, not this
+# server). A fixed tag, so the LG release ("lg-latest") can't take its place.
+_REL = "https://github.com/remoo20r/arabsat/releases/download/desktop-latest/"
+DESKTOP_LINKS = {
+    "/windows": _REL + "ArabeskTV-Windows.exe", "/pc": _REL + "ArabeskTV-Windows.exe",
+    "/mac": _REL + "ArabeskTV-Mac.dmg", "/macbook": _REL + "ArabeskTV-Mac.dmg",
+}
 import base64
 import gzip
 import hashlib
@@ -354,8 +364,16 @@ class Handler(SimpleHTTPRequestHandler):
             raise ValueError("bad server")
         return servers[i]["host"].rstrip("/")
 
+    def desktop_redirect(self, path):
+        self.send_response(302)
+        self.send_header("Location", DESKTOP_LINKS[path])
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     # ---------- routes ----------
     def do_HEAD(self):
+        if urllib.parse.urlparse(self.path).path in DESKTOP_LINKS:
+            return self.desktop_redirect(urllib.parse.urlparse(self.path).path)
         if urllib.parse.urlparse(self.path).path in ("/apk", "/android", "/app"):
             self.send_response(302)
             self.send_header("Location", "/ArabeskTV.apk")
@@ -417,6 +435,8 @@ class Handler(SimpleHTTPRequestHandler):
         except Exception as e:  # noqa
             sys.stderr.write("error: %r\n" % e)
             return self.send_json({"error": "server error"}, 502)
+        if url.path in DESKTOP_LINKS:   # Windows / Mac app downloads, served by GitHub
+            return self.desktop_redirect(url.path)
         if url.path in ("/apk", "/android", "/app"):   # short link for the Android app download
             self.send_response(302)
             self.send_header("Location", "/ArabeskTV.apk")
