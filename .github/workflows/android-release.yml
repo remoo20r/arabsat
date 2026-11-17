@@ -1,0 +1,29 @@
+name: Publish Android app to the fixed link
+
+# Pushing a new public/ArabeskTV.apk updates the file on the fixed release tag
+# android-latest, so https://github.com/remoo20r/arabsat/releases/download/android-latest/ArabeskTV.apk
+# (and every short link pointing to it) always gives the newest app.
+on:
+  push:
+    branches: [main]
+    paths: [public/ArabeskTV.apk]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the APK is signed with the Arabesk TV key
+        run: |
+          APKSIGNER=$(ls -d $ANDROID_HOME/build-tools/*/apksigner | tail -1)
+          $APKSIGNER verify --print-certs public/ArabeskTV.apk | tee /tmp/cert.txt
+          grep -q 4e2c989005d25bc2b1047a9703a2df9267cb78d9ab081b79909cc649b4a11867 /tmp/cert.txt \
+            || { echo "::error::Not signed with the Arabesk TV key, not publishing"; exit 1; }
+      - name: Replace the file on android-latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload android-latest public/ArabeskTV.apk --clobber -R ${{ github.repository }}
