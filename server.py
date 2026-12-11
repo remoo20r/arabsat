@@ -715,6 +715,20 @@ class Handler(SimpleHTTPRequestHandler):
                                        "traffic": {"month": t["month"], "video_gb": round(t.get("bytes", 0) / 1024 ** 3, 2),
                                                    "apk_gb": round(t.get("apk", 0) / 1024 ** 3, 2),
                                                    "cap_gb": round(traffic_cap_bytes() / 1024 ** 3, 2)}})
+            if body.get("drop_last"):   # undo a package added by mistake: only the last one, only if no code uses it
+                with _act_lock:
+                    sv = load_servers()
+                    d = act_load()
+                    last = len(sv) - 1
+                    if last < 1 or sv[last]["name"] != str(body.get("name") or "") or any(
+                            str(r.get("s")) == str(last) for r in d.values()):
+                        return self.send_json({"ok": False, "error": "in use"})
+                    sv.pop()
+                    tmp = os.path.join(ROOT, "servers.json.tmp")
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        json.dump(sv, f, ensure_ascii=False, indent=1)
+                    os.replace(tmp, os.path.join(ROOT, "servers.json"))
+                return self.send_json({"ok": True, "count": len(sv)})
             name = str(body.get("name") or "").strip()[:40]
             host = str(body.get("host") or "").strip()
             if host and not host.lower().startswith(("http://", "https://")):
